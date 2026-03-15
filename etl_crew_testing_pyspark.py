@@ -33,10 +33,17 @@ order_items = spark.table("order_items")
 #          (oi.quantity * oi.price) AS total_price
 #   FROM orders o
 #   JOIN order_items oi ON o.order_id = oi.order_id
+#
+# Note: Explicit join condition used (rather than on="order_id") to avoid
+#       column resolution ambiguity in downstream .select() calls.
 # ---------------------------------------------------------------------------
 order_base = (
     orders.alias("o")
-    .join(order_items.alias("oi"), on="order_id", how="inner")
+    .join(
+        order_items.alias("oi"),
+        on=F.col("o.order_id") == F.col("oi.order_id"),
+        how="inner",
+    )
     .select(
         F.col("o.order_id"),
         F.col("o.customer_id"),
@@ -56,13 +63,17 @@ order_base = (
 #          SUM(total_price) AS monthly_revenue
 #   FROM order_base
 #   GROUP BY customer_id, DATE_FORMAT(order_date, '%Y-%m')
+#
+# Note: customer_revenue is cached because it is consumed twice downstream
+#       (by customer_rank and customer_growth), avoiding double recomputation
+#       of the full order_base join + aggregation.
 # ---------------------------------------------------------------------------
 customer_revenue = (
     order_base
     .withColumn("order_month", F.date_format(F.col("order_date"), "yyyy-MM"))
     .groupBy("customer_id", "order_month")
     .agg(F.sum("total_price").alias("monthly_revenue"))
-)
+).cache()
 
 # ---------------------------------------------------------------------------
 # CTE: customer_rank
@@ -125,6 +136,9 @@ result = (
         F.col("cg.order_month"),
         F.col("cg.monthly_revenue"),
         F.col("cg.prev_month_revenue"),
+        # NOTE: revenue_growth will be NULL for each customer's earliest
+        # recorded month because prev_month_revenue is NULL for the LAG
+        # base case. This matches the behaviour of the original SQL.
         (F.col("cg.monthly_revenue") - F.col("cg.prev_month_revenue")).alias("revenue_growth"),
         F.col("cr.revenue_rank"),
     )
